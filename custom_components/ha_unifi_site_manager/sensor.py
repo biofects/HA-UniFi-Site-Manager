@@ -14,6 +14,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
@@ -268,6 +269,11 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
         shortname = device.get("shortname", model)
         product_line = device.get("productLine", "network").title()
 
+        # via_device wants the parent device's registry id, not an identifiers
+        # tuple (that form is deprecated). Resolve it by identifiers lookup.
+        dev_reg = dr.async_get(self.hass)
+        via_device = next(iter(dev_reg.async_get_devices(identifiers={(DOMAIN, self._site_id)})), None)
+
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self._site_id}_{self._device_mac}")},
             name=self._device_name,
@@ -275,7 +281,7 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
             model=model,
             sw_version=device.get("version"),
             suggested_area=product_line,
-            via_device=(DOMAIN, f"{self._site_id}"),  # Link to site as parent device
+            via_device_id=via_device.id if via_device else None,  # Link to site as parent device
         )
 
     @property

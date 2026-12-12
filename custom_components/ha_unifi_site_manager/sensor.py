@@ -14,6 +14,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
@@ -23,6 +24,20 @@ from homeassistant.helpers.update_coordinator import (
 from homeassistant.util import dt
 
 from .const import DOMAIN, MANUFACTURER, STATE_ONLINE, STATE_OFFLINE, CONF_SITES
+
+
+def _supports_via_device_id() -> bool:
+    """Return True if DeviceInfo accepts via_device_id (HA 2026.8+)."""
+    dataclass_fields = getattr(DeviceInfo, "__dataclass_fields__", None)
+    if isinstance(dataclass_fields, dict):
+        return "via_device_id" in dataclass_fields
+    typeddict_keys = getattr(DeviceInfo, "__optional_keys__", frozenset()) | getattr(
+        DeviceInfo, "__required_keys__", frozenset()
+    )
+    if typeddict_keys:
+        return "via_device_id" in typeddict_keys
+    return "via_device_id" in getattr(DeviceInfo, "__annotations__", {})
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -257,7 +272,7 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
         self._attr_has_entity_name = True
 
     @property
-    def device_info(self) -> DeviceInfo:
+    def device_info(self) -> DeviceInfo | None:
         """Return device info."""
         device = self._get_device()
         if not device:
@@ -268,6 +283,47 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
         shortname = device.get("shortname", model)
         product_line = device.get("productLine", "network").title()
 
+        parent_identifier = (DOMAIN, f"site_{self._site_id}")
+        via_kwargs: dict[str, Any] = {}
+        # Guard via_device_id (added 2026.8) and modern registry lookups (2026.12+)
+        # so integrations keep working down to hacs.json's 2023.8.0 floor.
+        if _supports_via_device_id():
+            hass = self.hass or getattr(self.coordinator, "hass", None)
+            if hass is not None:
+                dev_reg = dr.async_get(hass)
+                config_entry = (
+                    self.platform.config_entry
+                    if (self.platform and self.platform.config_entry)
+                    else getattr(self.coordinator, "config_entry", None)
+                )
+                entry_id = config_entry.entry_id if config_entry else None
+                parent_dev = None
+                if hasattr(dev_reg, "async_get_device_by_identifier") and entry_id:
+                    parent_dev = dev_reg.async_get_device_by_identifier(
+                        parent_identifier, entry_id
+                    )
+                elif hasattr(dev_reg, "async_get_devices"):
+                    if entry_id:
+                        matches = dev_reg.async_get_devices(
+                            identifiers={parent_identifier},
+                            config_entry_id=entry_id,
+                        )
+                    else:
+                        matches = dev_reg.async_get_devices(
+                            identifiers={parent_identifier}
+                        )
+                    parent_dev = next(iter(matches), None)
+                else:
+                    parent_dev = dev_reg.async_get_device(
+                        identifiers={parent_identifier}
+                    )
+                # Omit via_device_id when unresolved so DeviceRegistry preserves
+                # any existing parent link instead of clearing it to None.
+                if parent_dev is not None and getattr(parent_dev, "id", None):
+                    via_kwargs["via_device_id"] = parent_dev.id
+        else:
+            via_kwargs["via_device"] = parent_identifier
+
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self._site_id}_{self._device_mac}")},
             name=self._device_name,
@@ -275,7 +331,7 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
             model=model,
             sw_version=device.get("version"),
             suggested_area=product_line,
-            via_device=(DOMAIN, f"{self._site_id}"),  # Link to site as parent device
+            **via_kwargs,
         )
 
     @property

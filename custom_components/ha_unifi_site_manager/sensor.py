@@ -285,38 +285,21 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
 
         parent_identifier = (DOMAIN, f"site_{self._site_id}")
         via_kwargs: dict[str, Any] = {}
-        # Guard via_device_id (added 2026.8) and modern registry lookups (2026.12+)
-        # so integrations keep working down to hacs.json's 2023.8.0 floor.
+        # Guard via_device_id and async_get_device_by_identifier (both added in HA 2026.8.0)
+        # so the integration keeps working down to hacs.json's 2023.8.0 floor.
         if _supports_via_device_id():
             hass = self.hass or getattr(self.coordinator, "hass", None)
-            if hass is not None:
+            config_entry = (
+                self.platform.config_entry
+                if (self.platform and self.platform.config_entry)
+                else getattr(self.coordinator, "config_entry", None)
+            )
+            entry_id = config_entry.entry_id if config_entry else None
+            if hass is not None and entry_id:
                 dev_reg = dr.async_get(hass)
-                config_entry = (
-                    self.platform.config_entry
-                    if (self.platform and self.platform.config_entry)
-                    else getattr(self.coordinator, "config_entry", None)
+                parent_dev = dev_reg.async_get_device_by_identifier(
+                    parent_identifier, entry_id
                 )
-                entry_id = config_entry.entry_id if config_entry else None
-                parent_dev = None
-                if hasattr(dev_reg, "async_get_device_by_identifier") and entry_id:
-                    parent_dev = dev_reg.async_get_device_by_identifier(
-                        parent_identifier, entry_id
-                    )
-                elif hasattr(dev_reg, "async_get_devices"):
-                    if entry_id:
-                        matches = dev_reg.async_get_devices(
-                            identifiers={parent_identifier},
-                            config_entry_id=entry_id,
-                        )
-                    else:
-                        matches = dev_reg.async_get_devices(
-                            identifiers={parent_identifier}
-                        )
-                    parent_dev = next(iter(matches), None)
-                else:
-                    parent_dev = dev_reg.async_get_device(
-                        identifiers={parent_identifier}
-                    )
                 # Omit via_device_id when unresolved so DeviceRegistry preserves
                 # any existing parent link instead of clearing it to None.
                 if parent_dev is not None and getattr(parent_dev, "id", None):

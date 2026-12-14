@@ -27,16 +27,16 @@ from .const import DOMAIN, MANUFACTURER, STATE_ONLINE, STATE_OFFLINE, CONF_SITES
 
 
 def _supports_via_device_id() -> bool:
-    """Return True if DeviceInfo accepts via_device_id (HA 2026.8+)."""
+    """Return True if DeviceInfo and DeviceRegistry support via_device_id (HA 2026.8+)."""
+    if not hasattr(dr.DeviceRegistry, "async_get_device_by_identifier"):
+        return False
     dataclass_fields = getattr(DeviceInfo, "__dataclass_fields__", None)
     if isinstance(dataclass_fields, dict):
         return "via_device_id" in dataclass_fields
     typeddict_keys = getattr(DeviceInfo, "__optional_keys__", frozenset()) | getattr(
         DeviceInfo, "__required_keys__", frozenset()
     )
-    if typeddict_keys:
-        return "via_device_id" in typeddict_keys
-    return "via_device_id" in getattr(DeviceInfo, "__annotations__", {})
+    return "via_device_id" in typeddict_keys
 
 
 async def async_setup_entry(
@@ -86,6 +86,8 @@ async def async_setup_entry(
             site_name = f"{hostname}-site"
             site_prefix = hostname
             _LOGGER.debug("Adding site sensor for %s with name %s", site_id, site_name)
+            # Add the site entity before its child devices so the site device
+            # exists in the registry when UniFiDeviceSensor resolves via_device_id.
             entities.append(UniFiSiteSensor(coordinator, site_id, site_name, host_id))
             host_devices = []
             for host_data in coordinator.data.get("devices", []):
@@ -288,7 +290,7 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
         # Guard via_device_id and async_get_device_by_identifier (both added in HA 2026.8.0)
         # so the integration keeps working down to hacs.json's 2023.8.0 floor.
         if _supports_via_device_id():
-            hass = self.hass or getattr(self.coordinator, "hass", None)
+            hass = self.hass or self.coordinator.hass
             config_entry = (
                 self.platform.config_entry
                 if (self.platform and self.platform.config_entry)
@@ -302,7 +304,7 @@ class UniFiDeviceSensor(CoordinatorEntity, SensorEntity):
                 )
                 # Omit via_device_id when unresolved so DeviceRegistry preserves
                 # any existing parent link instead of clearing it to None.
-                if parent_dev is not None and getattr(parent_dev, "id", None):
+                if parent_dev is not None:
                     via_kwargs["via_device_id"] = parent_dev.id
         else:
             via_kwargs["via_device"] = parent_identifier

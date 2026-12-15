@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
 from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 
+from .discovery import belongs_to_selection
 from .const import (
     DOMAIN,
     CONF_API_KEY,
@@ -61,31 +62,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     # Remove devices that don't belong to selected sites
     for device in devices:
-        # Check if device's identifiers contain a site ID we're removing
-        for identifier in device.identifiers:
-            if identifier[0] == DOMAIN:
-                # Device ID format is "{site_id}_{mac}"
-                site_id = identifier[1].split("_")[0]
-                if site_id not in selected_sites:
-                    _LOGGER.debug("Removing device %s for non-selected site %s", device.id, site_id)
-                    device_registry.async_remove_device(device.id)
-                break
-    
+        identifiers = [value for domain, value in device.identifiers if domain == DOMAIN]
+        if identifiers and not any(
+            belongs_to_selection(value, selected_sites) for value in identifiers
+        ):
+            if len(device.config_entries) == 1:
+                device_registry.async_remove_device(device.id)
+
     # Remove entities that don't belong to selected sites
     entries = async_entries_for_config_entry(entity_registry, entry.entry_id)
     for entity_entry in entries:
-        # Extract site ID from unique ID (format: "site_{site_id}" or "{site_id}_{device_mac}")
-        unique_id = entity_entry.unique_id
-        site_id = None
-        
-        if unique_id.startswith("site_"):
-            site_id = unique_id[5:]  # Remove "site_" prefix
-        else:
-            # For device sensors, the site ID is before the underscore
-            site_id = unique_id.split("_")[0]
-        
-        if site_id and site_id not in selected_sites:
-            _LOGGER.debug("Removing entity %s for non-selected site %s", entity_entry.entity_id, site_id)
+        if not belongs_to_selection(entity_entry.unique_id, selected_sites):
             entity_registry.async_remove(entity_entry.entity_id)
 
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):

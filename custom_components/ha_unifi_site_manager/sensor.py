@@ -22,6 +22,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 from homeassistant.util import dt
 
+from .discovery import new_configs
 from .const import DOMAIN, MANUFACTURER, STATE_ONLINE, STATE_OFFLINE, CONF_SITES
 
 async def async_setup_entry(
@@ -90,18 +91,27 @@ async def async_setup_entry(
             entities.append(UniFiISPMetricsDevice(coordinator, site_id, site_name, host_id))
 
 
-    # Add SD-WAN config sensors only if configs exist
-    sdwan_configs = coordinator.data.get("sdwan_configs", [])
-    if sdwan_configs:
-        for config in sdwan_configs:
-            config_id = config.get("id")
-            config_name = config.get("name", f"SDWAN-{config_id}")
-            entities.append(UniFiSDWANConfigSensor(coordinator, config_id, config_name))
-    else:
-        _LOGGER.info("No SD-WAN configs found; no SD-WAN sensors will be created.")
-
-    _LOGGER.debug("Total entities created: %s", len(entities))
     async_add_entities(entities)
+    seen_configs: set[str] = set()
+
+    @callback
+    def discover_configs() -> None:
+        """Discover configs even when the first coordinator response was empty."""
+        additions = [
+            UniFiSDWANConfigSensor(
+                coordinator, config["id"], config.get("name") or f"SDWAN-{config['id']}"
+            )
+            for config in new_configs(
+                (coordinator.data or {}).get("sdwan_configs"), seen_configs
+            )
+        ]
+        if additions:
+            async_add_entities(additions)
+
+    entry.async_on_unload(coordinator.async_add_listener(discover_configs))
+    discover_configs()
+
+
 class UniFiSDWANConfigSensor(CoordinatorEntity, SensorEntity):
     """Representation of a UniFi SD-WAN Config sensor."""
 
@@ -147,7 +157,9 @@ class UniFiSDWANConfigSensor(CoordinatorEntity, SensorEntity):
         """Get the SD-WAN config data from coordinator."""
         if not self.coordinator.data:
             return None
-        for config in self.coordinator.data.get("sdwan_configs", []):
+        for config in self.coordinator.data.get("sdwan_configs") or ():
+            if not isinstance(config, dict):
+                continue
             if config.get("id") == self._config_id:
                 return config
         return None

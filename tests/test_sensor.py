@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, asynccontextmanager
+from datetime import timedelta
 import logging
 import tempfile
 import typing
@@ -13,9 +14,14 @@ from unittest.mock import patch
 import homeassistant.core as ha
 import homeassistant.helpers.area_registry as ar
 import homeassistant.helpers.device_registry as dr
-from homeassistant.helpers import frame
+import homeassistant.helpers.entity_registry as er
+from homeassistant.helpers import entity_platform as ep, frame, translation
 from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.typing import UndefinedType
+
+try:
+    from homeassistant.helpers.typing import Undefined as _UNDEFINED
+except ImportError:  # HA < 2026.12
+    from homeassistant.helpers.typing import UNDEFINED as _UNDEFINED
 
 from custom_components.ha_unifi_site_manager import sensor as sensor_mod
 from custom_components.ha_unifi_site_manager.const import CONF_SITES, DOMAIN
@@ -76,7 +82,12 @@ def _make_entry(entry_id: str = "entry_1", site_id: str = "west") -> SimpleNames
         domain=DOMAIN,
         disabled_by=None,
         subentries={},
+        pref_disable_new_entities=False,
+        pref_disable_polling=False,
         data={CONF_SITES: {site_id: True}},
+        async_create_task=lambda hass, coro, name=None, eager_start=True: hass.async_create_task(
+            coro, name, eager_start=eager_start
+        ),
     )
 
 
@@ -95,16 +106,25 @@ async def _ha_env(entries: list[SimpleNamespace]):
     with tempfile.TemporaryDirectory() as cfg:
         hass = ha.HomeAssistant(cfg)
         entry_map = {e.entry_id: e for e in entries}
+
+        async def _noop() -> None:
+            return None
+
         hass.config_entries = SimpleNamespace(
-            async_get_entry=lambda cid: entry_map.get(cid)
+            async_get_entry=lambda cid: entry_map.get(cid),
+            async_wait_initialized=_noop,
         )
         frame.async_setup(hass)
+        translation.async_setup(hass)
         area_reg = ar.AreaRegistry(hass)
         hass.data[ar.DATA_REGISTRY] = area_reg
         await area_reg.async_load()
         reg = dr.DeviceRegistry(hass)
         hass.data[dr.DATA_REGISTRY] = reg
         await reg.async_load()
+        ent_reg = er.EntityRegistry(hass)
+        hass.data[er.DATA_REGISTRY] = ent_reg
+        await ent_reg.async_load()
         try:
             yield hass, reg
         finally:
@@ -124,26 +144,21 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                 coord = _make_coord(hass, config_entry=entry)
                 hass.data[DOMAIN] = {entry.entry_id: coord}
 
-                added_entities: list = []
+                platform = ep.EntityPlatform(
+                    hass=hass,
+                    logger=logging.getLogger(__name__),
+                    domain="sensor",
+                    platform_name=DOMAIN,
+                    platform=sensor_mod,
+                    scan_interval=timedelta(seconds=30),
+                    entity_namespace=None,
+                )
+                setup_ok = await platform.async_setup_entry(entry)
+                await hass.async_block_till_done()
 
-                def _add_entities(ents) -> None:
-                    added_entities.extend(ents)
-                    # Register devices synchronously from the callback so sensor.py
-                    # remains on the call stack for frame.report_usage checks.
-                    for entity in ents:
-                        entity.hass = hass
-                        entity.platform = SimpleNamespace(config_entry=entry)
-                        dinfo = entity.device_info
-                        self.assertIsNotNone(dinfo)
-                        reg.async_get_or_create_from_info(
-                            config_entry_id=entry.entry_id,
-                            device_info=dinfo,
-                        )
-
-                await sensor_mod.async_setup_entry(hass, entry, _add_entities)
-
+                self.assertTrue(setup_ok)
                 self.assertEqual(
-                    [type(ent) for ent in added_entities],
+                    [type(ent) for ent in platform.entities.values()],
                     [
                         sensor_mod.UniFiSiteSensor,
                         sensor_mod.UniFiDeviceSensor,
@@ -214,7 +229,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dinfo.via_device_id, site_dev.id)
                 self.assertNotEqual(dinfo.via_device_id, isp_dev.id)
                 if hasattr(dinfo, "via_device"):
-                    self.assertIsInstance(dinfo.via_device, UndefinedType)
+                    self.assertIs(dinfo.via_device, _UNDEFINED)
                 child_dev = reg.async_get_or_create_from_info(
                     config_entry_id=entry.entry_id,
                     device_info=dinfo,
@@ -271,9 +286,9 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                 dinfo = sensor.device_info
                 self.assertIsNotNone(dinfo)
                 assert dinfo is not None
-                self.assertIsInstance(dinfo.via_device_id, UndefinedType)
+                self.assertIs(dinfo.via_device_id, _UNDEFINED)
                 if hasattr(dinfo, "via_device"):
-                    self.assertIsInstance(dinfo.via_device, UndefinedType)
+                    self.assertIs(dinfo.via_device, _UNDEFINED)
 
                 updated_child = reg.async_get_or_create_from_info(
                     config_entry_id=entry.entry_id,
@@ -363,9 +378,9 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                     spy_device.assert_not_called()
                 self.assertIsNotNone(dinfo_none)
                 assert dinfo_none is not None
-                self.assertIsInstance(dinfo_none.via_device_id, UndefinedType)
+                self.assertIs(dinfo_none.via_device_id, _UNDEFINED)
                 if hasattr(dinfo_none, "via_device"):
-                    self.assertIsInstance(dinfo_none.via_device, UndefinedType)
+                    self.assertIs(dinfo_none.via_device, _UNDEFINED)
 
                 preserved_child = reg.async_get_or_create_from_info(
                     config_entry_id=entry_1.entry_id,
@@ -431,9 +446,9 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
         spy_async_get.assert_not_called()
         self.assertIsNotNone(no_hass_info)
         assert no_hass_info is not None
-        self.assertIsInstance(no_hass_info.via_device_id, UndefinedType)
+        self.assertIs(no_hass_info.via_device_id, _UNDEFINED)
         if hasattr(no_hass_info, "via_device"):
-            self.assertIsInstance(no_hass_info.via_device, UndefinedType)
+            self.assertIs(no_hass_info.via_device, _UNDEFINED)
 
         class LegacyDeviceInfo(typing.TypedDict, total=False):
             identifiers: set[tuple[str, str]]

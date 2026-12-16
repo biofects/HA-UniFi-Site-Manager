@@ -191,6 +191,15 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                     identifiers={(DOMAIN, "west")},
                     name="gw-main-site ISP Metrics",
                 )
+                existing_child = reg.async_get_or_create_from_info(
+                    config_entry_id=entry.entry_id,
+                    device_info=DeviceInfo(
+                        identifiers={(DOMAIN, "west_00:11:22:33:44:55")},
+                        via_device_id=isp_dev.id,
+                        name="gw-main-office-ap",
+                    ),
+                )
+                self.assertEqual(existing_child.via_device_id, isp_dev.id)
 
                 coord = _make_coord(hass, config_entry=entry)
                 sensor = sensor_mod.UniFiDeviceSensor(
@@ -210,6 +219,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                     config_entry_id=entry.entry_id,
                     device_info=dinfo,
                 )
+                self.assertEqual(child_dev.id, existing_child.id)
                 self.assertEqual(child_dev.via_device_id, site_dev.id)
                 self.assertNotEqual(child_dev.via_device_id, isp_dev.id)
                 self.assertEqual(capture.messages, [])
@@ -299,7 +309,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                 sensor_2 = sensor_mod.UniFiDeviceSensor(
                     coord_2, "west", "site-two", "dev1", "Office-AP", "00:11:22:33:44:55"
                 )
-                sensor_2.hass = hass
+                sensor_2.hass = None
                 sensor_2.platform = None
 
                 dinfo_2 = sensor_2.device_info

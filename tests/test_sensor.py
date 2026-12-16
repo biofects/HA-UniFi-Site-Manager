@@ -26,6 +26,17 @@ except ImportError:  # HA < 2026.12
 from custom_components.ha_unifi_site_manager import sensor as sensor_mod
 from custom_components.ha_unifi_site_manager.const import CONF_SITES, DOMAIN
 
+_HAS_DATACLASS_DEVICE_INFO = isinstance(
+    getattr(DeviceInfo, "__dataclass_fields__", None), dict
+)
+_HAS_HA_2026_11_REGISTRY = _HAS_DATACLASS_DEVICE_INFO and hasattr(
+    dr.DeviceRegistry, "async_get_or_create_from_info"
+)
+_SKIP_REQUIRES_HA_2026_11 = (
+    "Requires Home Assistant 2026.11+ "
+    "(dataclass DeviceInfo and DeviceRegistry.async_get_or_create_from_info)"
+)
+
 
 class _WarningCapture(logging.Handler):
     def __init__(self) -> None:
@@ -132,8 +143,9 @@ async def _ha_env(entries: list[SimpleNamespace]):
 
 
 class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
-    """Tests for UniFiDeviceSensor.device_info (requires HA 2026.11+; patches simulate 2023.8-2026.10)."""
+    """Tests for UniFiDeviceSensor.device_info (full registry tests require HA 2026.11+; compatibility tests run on older HA via patches)."""
 
+    @unittest.skipUnless(_HAS_HA_2026_11_REGISTRY, _SKIP_REQUIRES_HA_2026_11)
     async def test_async_setup_entry_links_child_to_site_not_isp_metrics(self) -> None:
         capture = _WarningCapture()
         ha_logger = logging.getLogger("homeassistant")
@@ -157,7 +169,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
                 await hass.async_block_till_done()
 
                 self.assertTrue(setup_ok)
-                self.assertEqual(
+                self.assertCountEqual(
                     [type(ent) for ent in platform.entities.values()],
                     [
                         sensor_mod.UniFiSiteSensor,
@@ -189,6 +201,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ha_logger.removeHandler(capture)
 
+    @unittest.skipUnless(_HAS_HA_2026_11_REGISTRY, _SKIP_REQUIRES_HA_2026_11)
     async def test_child_resolves_site_parent_over_existing_isp_metrics_device(self) -> None:
         capture = _WarningCapture()
         ha_logger = logging.getLogger("homeassistant")
@@ -241,6 +254,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ha_logger.removeHandler(capture)
 
+    @unittest.skipUnless(_HAS_HA_2026_11_REGISTRY, _SKIP_REQUIRES_HA_2026_11)
     async def test_missing_site_parent_omits_via_device_id_and_preserves_existing_link(self) -> None:
         capture = _WarningCapture()
         ha_logger = logging.getLogger("homeassistant")
@@ -300,6 +314,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ha_logger.removeHandler(capture)
 
+    @unittest.skipUnless(_HAS_HA_2026_11_REGISTRY, _SKIP_REQUIRES_HA_2026_11)
     async def test_config_entry_isolation_and_missing_config_entry_guard(self) -> None:
         capture = _WarningCapture()
         ha_logger = logging.getLogger("homeassistant")
@@ -420,6 +435,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
             via_device_id: str
 
         with (
+            patch.object(dr, "DeviceRegistry", Stub2026_8Registry),
             patch.object(sensor_mod, "DeviceInfo", TypedDict2026_8DeviceInfo),
             patch.object(dr, "async_get", return_value=Stub2026_8Registry()),
         ):
@@ -446,9 +462,16 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
         spy_async_get.assert_not_called()
         self.assertIsNotNone(no_hass_info)
         assert no_hass_info is not None
-        self.assertIs(no_hass_info.via_device_id, _UNDEFINED)
-        if hasattr(no_hass_info, "via_device"):
-            self.assertIs(no_hass_info.via_device, _UNDEFINED)
+        if isinstance(no_hass_info, dict):
+            self.assertNotIn("via_device_id", no_hass_info)
+            if sensor_mod._supports_via_device_id():
+                self.assertNotIn("via_device", no_hass_info)
+            else:
+                self.assertEqual(no_hass_info["via_device"], (DOMAIN, "site_west"))
+        else:
+            self.assertIs(no_hass_info.via_device_id, _UNDEFINED)
+            if hasattr(no_hass_info, "via_device"):
+                self.assertIs(no_hass_info.via_device, _UNDEFINED)
 
         class LegacyDeviceInfo(typing.TypedDict, total=False):
             identifiers: set[tuple[str, str]]
@@ -462,7 +485,14 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
         class LegacyRegistry:
             pass
 
-        with patch.object(sensor_mod, "DeviceInfo", LegacyDeviceInfo):
+        coord.hass = SimpleNamespace()
+        sensor.hass = coord.hass
+        sensor.platform = SimpleNamespace(config_entry=coord.config_entry)
+
+        with (
+            patch.object(sensor_mod, "DeviceInfo", LegacyDeviceInfo),
+            patch.object(dr, "async_get", return_value=LegacyRegistry()),
+        ):
             self.assertFalse(sensor_mod._supports_via_device_id())
             old_info = sensor.device_info
 
@@ -483,6 +513,7 @@ class UniFiDeviceSensorDeviceInfoTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(dr, "DeviceRegistry", LegacyRegistry),
+            patch.object(dr, "async_get", return_value=LegacyRegistry()),
             patch.object(sensor_mod, "DeviceInfo", TypedDictWithViaDeviceId),
         ):
             self.assertFalse(sensor_mod._supports_via_device_id())

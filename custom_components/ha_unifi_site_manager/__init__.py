@@ -14,6 +14,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
 from homeassistant.helpers.device_registry import async_get as async_get_device_registry
+from homeassistant.helpers.device_registry import DeviceEntry
 
 from .const import (
     DOMAIN,
@@ -92,6 +93,42 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, config_entry: ConfigEntry, device_entry: DeviceEntry
+) -> bool:
+    """Allow removing a device only when UniFi no longer reports it."""
+    coordinator = hass.data.get(DOMAIN, {}).get(config_entry.entry_id)
+    if coordinator is None or not coordinator.data:
+        # Without current data it cannot be told whether the device is stale.
+        return False
+
+    data = coordinator.data
+    selected_sites = config_entry.data.get(CONF_SITES) or {}
+    # Device identifiers the sensor platform builds from the current data.
+    current = {
+        f"sdwan_config_{config['id']}"
+        for config in data.get("sdwan_configs") or []
+        if config.get("id")
+    }
+    for site in data.get("sites") or []:
+        site_id = site.get("siteId")
+        host_id = site.get("hostId")
+        if not site_id or not host_id or site_id not in selected_sites:
+            continue
+        current.add(f"site_{site_id}")
+        current.add(site_id)
+        for host_data in data.get("devices") or []:
+            if host_data.get("hostId") != host_id:
+                continue
+            for device in host_data.get("devices") or []:
+                if device.get("mac"):
+                    current.add(f"{site_id}_{device['mac']}")
+
+    return not any(
+        identifier[0] == DOMAIN and identifier[1] in current
+        for identifier in device_entry.identifiers
+    )
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload the config entry when it changed."""

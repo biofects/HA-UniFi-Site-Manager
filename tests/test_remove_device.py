@@ -8,6 +8,7 @@ import importlib
 import pathlib
 import sys
 import unittest
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 from homeassistant.config_entries import ConfigEntryState
@@ -168,39 +169,34 @@ class RemoveConfigEntryDeviceTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self._remove(self._hass(), _device("site_west")))
         self.assertFalse(await self._remove(self._hass(), _device("sdwan_config_cfg1")))
 
-    async def test_tolerates_null_lists(self):
-        data = {
-            "sites": [{"siteId": "west", "hostId": "host_a"}],
-            "devices": [{"hostId": "host_a", "devices": None}],
-            "sdwan_configs": None,
-            "isp_metrics": None,
-        }
-        hass = self._hass(data=data)
-        self.assertFalse(await self._remove(hass, _device("site_west")))
-        self.assertTrue(await self._remove(hass, _device("sdwan_config_cfg1")))
-        hass = self._hass(data={"sites": None, "devices": None})
-        self.assertTrue(await self._remove(hass, _device("site_west")))
+    async def test_inventory_response_controls_removal(self):
+        for endpoint, key in [(2, PRESENT_KEYS[1]), (3, "sdwan_config_cfg1")]:
+            for response, allowed in [({}, False), ({"data": None}, False),
+                                      ({"data": {}}, False), ({"data": []}, True)]:
+                with self.subTest(endpoint=endpoint, response=response):
+                    replies = [{"data": COORDINATOR_DATA[k]} for k in
+                               ("sites", "data", "devices", "sdwan_configs")]
+                    replies[endpoint] = response
+                    coordinator = SimpleNamespace(
+                        _fetch_data=AsyncMock(side_effect=replies),
+                        _fetch_isp_metrics=AsyncMock(return_value={}),
+                    )
+                    cls = self.module.UniFiSiteManagerDataUpdateCoordinator
+                    data = await cls._async_update_data(coordinator)
+                    self.assertEqual(await self._remove(self._hass(data), _device(key)), allowed)
 
-    async def test_skips_entries_missing_host_id_or_mac(self):
-        # Entries without a host or a MAC are not counted as reported, so they
-        # never match a synthetic identifier such as "west_None".
-        no_host = {
-            "sites": [{"siteId": "west"}],
-            "devices": [{"devices": [{"id": "dev_x", "mac": "00:11:22:33:44:55"}]}],
-        }
-        cases = {
-            "site_west": no_host,
-            "west": no_host,
-            "west_00:11:22:33:44:55": no_host,
-            "west_None": {
-                "sites": [{"siteId": "west", "hostId": "host_a"}],
-                "devices": [{"hostId": "host_a", "devices": [{"id": "dev_y"}]}],
-            },
-        }
-        for key, data in cases.items():
-            with self.subTest(key=key):
-                hass = self._hass(data=data)
-                self.assertTrue(await self._remove(hass, _device(key)))
+    async def test_incomplete_inventory_blocks_removal(self):
+        for invalid in [
+            {"sites": None}, {"devices": None}, {"sdwan_configs": None},
+            {"sites": [{"siteId": "west"}]},
+            {"devices": [{"devices": []}]},
+            {"devices": [{"hostId": "host_a", "devices": None}]},
+            {"devices": [{"hostId": "host_a", "devices": [{"id": "dev_y"}]}]},
+            {"sdwan_configs": [{"name": "no-id"}]},
+        ]:
+            with self.subTest(invalid=invalid):
+                hass = self._hass({**COORDINATOR_DATA, **invalid})
+                self.assertFalse(await self._remove(hass, _device("site_east")))
 
     async def test_refuses_sdwan_config_with_missing_or_empty_id(self):
         # sensor.py creates sdwan_config_{config.get('id')} without filtering

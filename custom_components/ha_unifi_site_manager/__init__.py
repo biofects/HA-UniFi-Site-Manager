@@ -65,9 +65,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Check if device's identifiers contain a site ID we're removing
         for identifier in device.identifiers:
             if identifier[0] == DOMAIN:
-                # Device ID format is "{site_id}_{mac}"
-                site_id = identifier[1].split("_")[0]
-                if site_id not in selected_sites:
+                site_id = _site_id_from_key(identifier[1])
+                if site_id and site_id not in selected_sites:
                     _LOGGER.debug("Removing device %s for non-selected site %s", device.id, site_id)
                     device_registry.async_remove_device(device.id)
                 break
@@ -75,16 +74,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Remove entities that don't belong to selected sites
     entries = async_entries_for_config_entry(entity_registry, entry.entry_id)
     for entity_entry in entries:
-        # Extract site ID from unique ID (format: "site_{site_id}" or "{site_id}_{device_mac}")
-        unique_id = entity_entry.unique_id
-        site_id = None
-        
-        if unique_id.startswith("site_"):
-            site_id = unique_id[5:]  # Remove "site_" prefix
-        else:
-            # For device sensors, the site ID is before the underscore
-            site_id = unique_id.split("_")[0]
-        
+        site_id = _site_id_from_key(entity_entry.unique_id)
         if site_id and site_id not in selected_sites:
             _LOGGER.debug("Removing entity %s for non-selected site %s", entity_entry.entity_id, site_id)
             entity_registry.async_remove(entity_entry.entity_id)
@@ -111,6 +101,26 @@ async def async_remove_config_entry_device(
         return False
 
     data = coordinator.data
+    # Empty lists can confirm deletion. Missing or malformed inventory cannot.
+    if data.get("inventory_incomplete") or not all(
+        isinstance(data.get(key), list)
+        for key in ("sites", "devices", "sdwan_configs")
+    ):
+        return False
+    if any(
+        not isinstance(site, dict) or not site.get("siteId") or not site.get("hostId")
+        for site in data["sites"]
+    ) or any(
+        not isinstance(config, dict) or not config.get("id")
+        for config in data["sdwan_configs"]
+    ):
+        return False
+    for host in data["devices"]:
+        if not isinstance(host, dict) or not host.get("hostId") or not isinstance(host.get("devices"), list):
+            return False
+        if any(not isinstance(item, dict) or not item.get("mac") for item in host["devices"]):
+            return False
+
     selected_sites = config_entry.data.get(CONF_SITES) or {}
     # Device identifiers the sensor platform builds from the current data.
     current = {
@@ -135,6 +145,24 @@ async def async_remove_config_entry_device(
         identifier[0] == DOMAIN and identifier[1] in current
         for identifier in device_entry.identifiers
     )
+
+
+def _site_id_from_key(key: str) -> str | None:
+    """Return the site ID in a device identifier or entity unique ID.
+
+    Keys are "site_{site_id}" (site), "{site_id}_{mac}" (device),
+    "{site_id}" or "{site_id}_isp_metrics" (ISP metrics), and
+    "sdwan_config_{config_id}" (SD-WAN config, not tied to a site).
+    As before, a site ID is assumed to contain no underscore.
+    """
+    if key.startswith("sdwan_config_"):
+        return None
+    if key.startswith("site_"):
+        site_id = key[len("site_"):]
+    else:
+        site_id = key.split("_")[0]
+    return site_id or None
+
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload the config entry when it changed."""
@@ -195,19 +223,20 @@ class UniFiSiteManagerDataUpdateCoordinator(DataUpdateCoordinator):
 
                 # Get devices data
                 devices_response = await self._fetch_data(session, API_DEVICES_ENDPOINT)
-                if not devices_response:
-                    devices_response = {"data": []}
+                sdwan_response = await self._fetch_data(session, "/ea/sd-wan-configs")
 
-                # Fetch SD-WAN configs
-                sdwan_configs_response = await self._fetch_data(session, "/ea/sd-wan-configs")
-                if not sdwan_configs_response:
-                    sdwan_configs = []
-                else:
-                    sdwan_configs = sdwan_configs_response.get("data", [])
+                # Keep sensor fallbacks while recording whether removal is safe.
+                def inventory(response):
+                    rows = response.get("data") if isinstance(response, dict) else None
+                    return rows if isinstance(rows, list) else None
+
+                sites = inventory(sites_response)
+                devices = inventory(devices_response)
+                sdwan_configs = inventory(sdwan_response)
 
                 # Fetch ISP metrics for each site
                 isp_metrics = {}
-                for site in sites_response.get("data", []):
+                for site in sites or []:
                     site_id = site.get("siteId")
                     if site_id:
                         try:
@@ -224,10 +253,13 @@ class UniFiSiteManagerDataUpdateCoordinator(DataUpdateCoordinator):
 
                 return {
                     "data": hosts_response.get("data", []),
-                    "sites": sites_response.get("data", []),
-                    "devices": devices_response.get("data", []),
+                    "sites": sites or [],
+                    "devices": devices or [],
                     "isp_metrics": isp_metrics,
-                    "sdwan_configs": sdwan_configs,
+                    "sdwan_configs": sdwan_configs or [],
+                    "inventory_incomplete": any(
+                        rows is None for rows in (sites, devices, sdwan_configs)
+                    ),
                 }
 
         except Exception as err:

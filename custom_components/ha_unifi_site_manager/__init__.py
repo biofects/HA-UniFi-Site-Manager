@@ -6,7 +6,7 @@ import zoneinfo
 import aiohttp
 from async_timeout import timeout as async_timeout
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.const import Platform
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -98,18 +98,24 @@ async def async_remove_config_entry_device(
     hass: HomeAssistant, config_entry: ConfigEntry, device_entry: DeviceEntry
 ) -> bool:
     """Allow removing a device only when UniFi no longer reports it."""
+    if config_entry.state is not ConfigEntryState.LOADED:
+        return False
+
     coordinator = hass.data.get(DOMAIN, {}).get(config_entry.entry_id)
-    if coordinator is None or not coordinator.data:
-        # Without current data it cannot be told whether the device is stale.
+    if (
+        coordinator is None
+        or not coordinator.last_update_success
+        or not coordinator.data
+    ):
+        # Without a successful current snapshot it cannot be told whether the device is stale.
         return False
 
     data = coordinator.data
     selected_sites = config_entry.data.get(CONF_SITES) or {}
     # Device identifiers the sensor platform builds from the current data.
     current = {
-        f"sdwan_config_{config['id']}"
+        f"sdwan_config_{config.get('id')}"
         for config in data.get("sdwan_configs") or []
-        if config.get("id")
     }
     for site in data.get("sites") or []:
         site_id = site.get("siteId")

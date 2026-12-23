@@ -10,6 +10,8 @@ import sys
 import unittest
 from types import SimpleNamespace
 
+from homeassistant.config_entries import ConfigEntryState
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from custom_components.ha_unifi_site_manager.const import (  # noqa: E402
@@ -78,13 +80,17 @@ class RemoveConfigEntryDeviceTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.module = importlib.import_module(MODULE)
         self.entry = SimpleNamespace(
-            entry_id=ENTRY_ID, data={CONF_SITES: SELECTED_SITES}
+            entry_id=ENTRY_ID,
+            data={CONF_SITES: SELECTED_SITES},
+            state=ConfigEntryState.LOADED,
         )
 
-    def _hass(self, data=COORDINATOR_DATA, loaded=True):
+    def _hass(self, data=COORDINATOR_DATA, loaded=True, last_update_success=True):
         coordinators = {}
         if loaded:
-            coordinators[ENTRY_ID] = SimpleNamespace(data=data)
+            coordinators[ENTRY_ID] = SimpleNamespace(
+                data=data, last_update_success=last_update_success
+            )
         return SimpleNamespace(data={DOMAIN: coordinators})
 
     async def _remove(self, hass, device):
@@ -120,10 +126,42 @@ class RemoveConfigEntryDeviceTest(unittest.IsolatedAsyncioTestCase):
             self._hass(loaded=False),
             self._hass(data=None),
             self._hass(data={}),
+            self._hass(last_update_success=False),
         )
         for hass in unavailable:
             with self.subTest(hass=hass):
                 self.assertFalse(await self._remove(hass, _device("site_east")))
+        stale_hass = self._hass(last_update_success=False)
+        self.assertFalse(
+            await self._remove(stale_hass, _device("west_aa:bb:cc:dd:ee:ff"))
+        )
+
+    async def test_refuses_when_config_entry_state_not_loaded(self):
+        states = (
+            ConfigEntryState.SETUP_IN_PROGRESS,
+            ConfigEntryState.NOT_LOADED,
+            ConfigEntryState.SETUP_RETRY,
+            ConfigEntryState.UNLOAD_IN_PROGRESS,
+            ConfigEntryState.FAILED_UNLOAD,
+        )
+        hass = self._hass()
+        for state in states:
+            with self.subTest(state=state):
+                self.entry.state = state
+                self.assertFalse(await self._remove(hass, _device("site_east")))
+
+    async def test_refuses_device_reported_with_mac_only(self):
+        data = {
+            "sites": [{"siteId": "west", "hostId": "host_a"}],
+            "devices": [
+                {"hostId": "host_a", "devices": [{"mac": "00:11:22:33:44:55"}]}
+            ],
+        }
+        self.assertFalse(
+            await self._remove(
+                self._hass(data=data), _device("west_00:11:22:33:44:55")
+            )
+        )
 
     async def test_tolerates_null_selected_sites(self):
         self.entry.data = {CONF_SITES: None}
@@ -144,8 +182,8 @@ class RemoveConfigEntryDeviceTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self._remove(hass, _device("site_west")))
 
     async def test_skips_entries_missing_host_id_or_mac(self):
-        # Entries without a host, a MAC or an ID are not counted as reported,
-        # so they never match a synthetic identifier such as "west_None".
+        # Entries without a host or a MAC are not counted as reported, so they
+        # never match a synthetic identifier such as "west_None".
         no_host = {
             "sites": [{"siteId": "west"}],
             "devices": [{"devices": [{"id": "dev_x", "mac": "00:11:22:33:44:55"}]}],
@@ -158,12 +196,31 @@ class RemoveConfigEntryDeviceTest(unittest.IsolatedAsyncioTestCase):
                 "sites": [{"siteId": "west", "hostId": "host_a"}],
                 "devices": [{"hostId": "host_a", "devices": [{"id": "dev_y"}]}],
             },
-            "sdwan_config_None": {"sdwan_configs": [{"name": "no-id"}]},
         }
         for key, data in cases.items():
             with self.subTest(key=key):
                 hass = self._hass(data=data)
                 self.assertTrue(await self._remove(hass, _device(key)))
+
+    async def test_refuses_sdwan_config_with_missing_or_empty_id(self):
+        # sensor.py creates sdwan_config_{config.get('id')} without filtering
+        # out missing or empty IDs, so matching devices must be retained.
+        self.assertFalse(
+            await self._remove(
+                self._hass(data={"sdwan_configs": [{"name": "no-id"}]}),
+                _device("sdwan_config_None"),
+            )
+        )
+        self.assertFalse(
+            await self._remove(
+                self._hass(data={"sdwan_configs": [{"id": "", "name": "empty-id"}]}),
+                _device("sdwan_config_"),
+            )
+        )
+        self.assertTrue(
+            await self._remove(self._hass(), _device("sdwan_config_None"))
+        )
+        self.assertTrue(await self._remove(self._hass(), _device("sdwan_config_")))
 
 if __name__ == "__main__":
     unittest.main()

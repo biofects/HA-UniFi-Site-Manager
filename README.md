@@ -173,6 +173,12 @@ logger:
 
 Feel free to contribute to this project. Please read the contributing guidelines before making a pull request.
 
+## Contributors
+
+Thanks to [@don-petry](https://github.com/don-petry) for fixing how UniFi devices link to their parent site in Home Assistant and adding regression tests ([PR #13](https://github.com/biofects/HA-UniFi-Site-Manager/pull/13)).
+
+See the [contributor list](CONTRIBUTORS.md) for details.
+
 ## 📜 License
 
 This project is licensed under the MIT License - see the LICENSE file for details.

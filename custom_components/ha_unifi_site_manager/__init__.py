@@ -64,9 +64,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Check if device's identifiers contain a site ID we're removing
         for identifier in device.identifiers:
             if identifier[0] == DOMAIN:
-                # Device ID format is "{site_id}_{mac}"
-                site_id = identifier[1].split("_")[0]
-                if site_id not in selected_sites:
+                site_id = _site_id_from_key(identifier[1])
+                if site_id and site_id not in selected_sites:
                     _LOGGER.debug("Removing device %s for non-selected site %s", device.id, site_id)
                     device_registry.async_remove_device(device.id)
                 break
@@ -74,16 +73,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Remove entities that don't belong to selected sites
     entries = async_entries_for_config_entry(entity_registry, entry.entry_id)
     for entity_entry in entries:
-        # Extract site ID from unique ID (format: "site_{site_id}" or "{site_id}_{device_mac}")
-        unique_id = entity_entry.unique_id
-        site_id = None
-        
-        if unique_id.startswith("site_"):
-            site_id = unique_id[5:]  # Remove "site_" prefix
-        else:
-            # For device sensors, the site ID is before the underscore
-            site_id = unique_id.split("_")[0]
-        
+        site_id = _site_id_from_key(entity_entry.unique_id)
         if site_id and site_id not in selected_sites:
             _LOGGER.debug("Removing entity %s for non-selected site %s", entity_entry.entity_id, site_id)
             entity_registry.async_remove(entity_entry.entity_id)
@@ -92,6 +82,22 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok
+
+def _site_id_from_key(key: str) -> str | None:
+    """Return the site ID in a device identifier or entity unique ID.
+
+    Keys are "site_{site_id}" (site), "{site_id}_{mac}" (device),
+    "{site_id}" or "{site_id}_isp_metrics" (ISP metrics), and
+    "sdwan_config_{config_id}" (SD-WAN config, not tied to a site).
+    As before, a site ID is assumed to contain no underscore.
+    """
+    if key.startswith("sdwan_config_"):
+        return None
+    if key.startswith("site_"):
+        site_id = key[len("site_"):]
+    else:
+        site_id = key.split("_")[0]
+    return site_id or None
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload the config entry when it changed."""
